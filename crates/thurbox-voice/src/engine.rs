@@ -63,8 +63,14 @@ impl Engine {
 
     /// Transcribe 16 kHz mono samples. `vocabulary` biases Whisper towards
     /// words it would otherwise mishear; Parakeet has no equivalent and
-    /// ignores it.
-    pub fn transcribe(&mut self, samples: &[f32], vocabulary: Option<&str>) -> Result<String> {
+    /// ignores it. `language` is the language Whisper decodes in — left to
+    /// `None`, it detects one, and on a short clip it can guess wrong.
+    pub fn transcribe(
+        &mut self,
+        samples: &[f32],
+        vocabulary: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<String> {
         let text = match self {
             // A piece at a time: in one long pass Parakeet drops whole phrases
             // around pauses (see `audio::speech_chunks`).
@@ -81,10 +87,14 @@ impl Engine {
                 texts.join(" ")
             }
             Engine::Whisper(engine) => {
+                // "auto" is how the config asks for Whisper to detect the
+                // language itself.
+                let language = language.filter(|l| !l.eq_ignore_ascii_case("auto"));
                 engine
                     .transcribe_with(
                         samples,
                         &WhisperInferenceParams {
+                            language: language.map(str::to_string),
                             initial_prompt: vocabulary.map(str::to_string),
                             ..Default::default()
                         },

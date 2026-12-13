@@ -393,7 +393,7 @@ fn test(
     for &id in engines {
         let (mut engine, load) = Engine::load(id, &models_root)?;
         let started = Instant::now();
-        let text = engine.transcribe(speech, vocabulary)?;
+        let text = engine.transcribe(speech, vocabulary, config.voice.language.as_deref())?;
         let infer = started.elapsed();
         eprintln!(
             "[{}] audio {:.1}s · load {:.2}s · infer {:.2}s · {:.0}× realtime",

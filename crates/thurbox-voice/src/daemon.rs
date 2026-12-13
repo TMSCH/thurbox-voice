@@ -354,7 +354,7 @@ impl Daemon {
                 .filter(|(id, _)| *id == engine_id)
                 .context("the model failed to load — see daemon.log")?;
             let vocabulary = (*id == EngineId::Whisper).then_some(ctx.vocabulary.as_str());
-            engine.transcribe(speech, vocabulary)?
+            engine.transcribe(speech, vocabulary, self.config.voice.language.as_deref())?
         };
         let infer_s = started.elapsed().as_secs_f64();
 

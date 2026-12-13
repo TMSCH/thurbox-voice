@@ -23,6 +23,10 @@ pub struct Config {
 pub struct VoiceConfig {
     /// The speech engine the daemon uses unless a `start` names another.
     pub engine: crate::engine::EngineId,
+    /// The language Whisper decodes in, as a Whisper language code ("fr",
+    /// "en", …). Left unset, Whisper detects one, which it gets wrong on
+    /// short clips. Parakeet detects on its own and ignores this.
+    pub language: Option<String>,
     /// The daemon exits after this long with nothing to do, which is what
     /// gives the model's memory back. Its next `start` reloads it.
     pub unload_after_secs: u64,
@@ -32,6 +36,7 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             engine: crate::engine::EngineId::Parakeet,
+            language: None,
             unload_after_secs: 600,
         }
     }
@@ -181,6 +186,7 @@ mod tests {
         assert_eq!(config.cleanup.anthropic.model, "claude-haiku-5-5");
         assert!(config.cleanup.openai.model.is_none());
         assert_eq!(config.voice.engine, crate::engine::EngineId::Parakeet);
+        assert!(config.voice.language.is_none());
         assert!(config.context.glossary.is_empty());
     }
 
