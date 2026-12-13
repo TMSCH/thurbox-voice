@@ -128,6 +128,9 @@ pasted instead; if no backend answers at all, the raw transcript is pasted too.
 ### Cleanup configuration
 
 ```toml
+[voice]
+language = "fr"              # the language Whisper decodes in; "auto" detects
+
 [cleanup]
 enabled = true
 backend = "auto"            # "auto" | "anthropic" | "openai" | "agent"
@@ -154,6 +157,12 @@ Codex's catalog at low effort. Context is a built-in word list (`thurbox`,
 `tmux`, `worktree`, `Claude Code`, `nextest`, …), your glossary, and the target
 session as Fleet reports it (its Task, harness, repo, branch and screen).
 Whisper is also primed with the word lists.
+
+`[voice] language` is the language Whisper decodes in; left to `auto`, it
+detects one, which it gets wrong on short clips. Parakeet detects on its own
+and ignores it. The words the cleanup model is given are the words it uses
+when the speech model mangled them, so a glossary is what fixes a technical
+term — `"worktree"` said as "Work Tray".
 
 ## Behind the key
 

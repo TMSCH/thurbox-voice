@@ -113,7 +113,7 @@ pub fn run(
     let output = unwrap_output(&output);
     let (kept, echo) = strip_echo(raw, &output);
     let kept = unwrap_output(kept);
-    let rejected = guard(raw, &kept);
+    let rejected = guard(raw, &kept, context);
     Ok(Cleaned {
         text: if rejected.is_some() {
             raw.to_string()
@@ -620,7 +620,7 @@ fn words(text: &str) -> HashSet<String> {
 /// the length. Thresholds are deliberately loose — the cost of a false
 /// rejection is only the raw text, the cost of a false accept is a prompt
 /// the user did not say.
-pub fn guard(raw: &str, cleaned: &str) -> Option<String> {
+pub fn guard(raw: &str, cleaned: &str, context: Option<&str>) -> Option<String> {
     if cleaned.trim().is_empty() {
         return Some("empty output".to_string());
     }
@@ -650,17 +650,29 @@ pub fn guard(raw: &str, cleaned: &str) -> Option<String> {
     // drops a "fragment" that was really a second request, loses them.
     let said = content_words(&fluent);
     if said.len() >= MIN_CONTENT {
-        let kept = kept_in_order(&said, &content_words(cleaned));
+        let cleaned_words = content_words(cleaned);
+        let kept = kept_in_order(&said, &cleaned_words);
         let share = |kept: &[bool]| kept.iter().filter(|&&k| k).count() as f64 / kept.len() as f64;
         let all = share(&kept);
-        if all < MIN_CONTENT_KEPT {
+        // A correction replaces a misheard word with the right one, and the
+        // right one is in the word list the cleanup was given: "Cargo Next S"
+        // becomes "cargo nextest", and what was said is not what is written.
+        // The word that was said does not survive that swap, so the share
+        // falls — and it falls exactly when the cleanup did its job. The
+        // word list is the proof: a cleanup that wrote the list's words the
+        // transcript did not have has corrected, not answered. Without this,
+        // a dictation whose technical terms were mangled most — French
+        // mangles them more, because two languages share the sentence — is
+        // the one whose cleanup is refused.
+        let corrected = corrected_terms(context, &said, &cleaned_words);
+        if all < MIN_CONTENT_KEPT && corrected < MIN_CORRECTIONS {
             return Some(format!(
                 "only {:.0}% of the content words survived",
                 all * 100.0
             ));
         }
         let closing = share(&kept[kept.len() - (kept.len() / 5).max(CLOSING_MIN)..]);
-        if closing < MIN_CLOSING_KEPT {
+        if closing < MIN_CLOSING_KEPT && corrected < MIN_CORRECTIONS {
             return Some(format!(
                 "only {:.0}% of the closing content words survived",
                 closing * 100.0
@@ -669,6 +681,38 @@ pub fn guard(raw: &str, cleaned: &str) -> Option<String> {
     }
     None
 }
+
+/// How many words of the word list the cleanup wrote that the transcript
+/// did not have.
+fn corrected_terms(context: Option<&str>, said: &[String], cleaned: &[String]) -> usize {
+    let list = vocabulary(context);
+    if list.is_empty() {
+        return 0;
+    }
+    let said: HashSet<&String> = said.iter().collect();
+    cleaned
+        .iter()
+        .filter(|w| list.contains(*w) && !said.contains(w))
+        .count()
+}
+
+/// The word list the cleanup model was given, read back from the context
+/// the caller built.
+fn vocabulary(context: Option<&str>) -> HashSet<String> {
+    let Some(text) = context else { return HashSet::new() };
+    let line = text.lines().next().unwrap_or_default();
+    let Some(list) = line.strip_prefix("Vocabulary likely in play:") else {
+        return HashSet::new();
+    };
+    list.split(',')
+        .map(|w| w.trim().to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// How many words of the word list a cleanup may write that the transcript
+/// did not have, and still count as a correction rather than an answer.
+const MIN_CORRECTIONS: usize = 2;
 
 /// Below this many content words there is too little to judge by.
 const MIN_CONTENT: usize = 9;
@@ -751,11 +795,94 @@ const DROPPABLE: &[&str] = &[
     "your",
 ];
 
+/// The French counterpart of [`DROPPABLE`]: the function words and the
+/// spoken hedges a French cleanup removes. Without it, a faithful French
+/// cleanup is refused: "en fait" and "du coup" are content words by shape
+/// ("fait", "coup"), so dropping them — exactly what the prompt asks for —
+/// costs the cleanup the share of content it has to keep.
+const FRENCH_DROPPABLE: &[&str] = &[
+    // Spoken hedges and fillers.
+    "euh",
+    "hein",
+    "ben",
+    "bah",
+    "voila",
+    "enfin",
+    "justement",
+    "coup",
+    "fait",
+    "gens",
+    // Function words: articles and pronouns under four letters are already
+    // ignored by length.
+    "avec",
+    "cette",
+    "dans",
+    "pour",
+    "plus",
+    "mais",
+    "nous",
+    "vous",
+    "votre",
+    "vos",
+    "leur",
+    "leurs",
+    "tout",
+    "tous",
+    "toute",
+    "toutes",
+    "tres",
+    "bien",
+    "aussi",
+    "comme",
+    "meme",
+    "sans",
+    "chez",
+    "entre",
+    "vers",
+    "dont",
+    "quand",
+    "alors",
+    "donc",
+    "puis",
+    "encore",
+    "cela",
+    "celui",
+    "celle",
+    "ceux",
+    "pourtant",
+    // Auxiliaries: the English list drops the same kind of word.
+    "sont",
+    "etait",
+    "etaient",
+    "serait",
+    "sera",
+    "avons",
+    "avez",
+    "ont",
+    "avait",
+    "avaient",
+    "suis",
+    "etes",
+    "faire",
+    "faites",
+    "peut",
+    "doit",
+    "doivent",
+    "vais",
+    "vas",
+    "allons",
+    "allez",
+];
+
 /// The words of `text` that carry its meaning, in order, repeats kept.
 fn content_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
-        .filter(|w| w.chars().count() >= 4 && !DROPPABLE.contains(&w.as_str()))
+        .filter(|w| {
+            w.chars().count() >= 4
+                && !DROPPABLE.contains(&w.as_str())
+                && !FRENCH_DROPPABLE.contains(&w.as_str())
+        })
         .collect()
 }
 
@@ -811,7 +938,43 @@ mod tests {
     fn a_correction_passes() {
         let fixed = "Add a bulk transfer endpoint to the payouts service, then run cargo \
                      nextest and open a pull request on the thurbox repo.";
-        assert_eq!(guard(RAW, fixed), None);
+        assert_eq!(guard(RAW, fixed, None), None);
+    }
+
+    #[test]
+    fn a_faithful_french_cleanup_passes() {
+        // The French fillers the prompt asks the model to remove are content
+        // words by shape: without [`FRENCH_DROPPABLE`] this cleanup is
+        // refused, and the raw transcript is pasted instead.
+        let raw = "E. Ajoute un bouton de suppression dans le composant de facturation. En \
+                   fait, du coup, mets aussi une confirmation.";
+        let cleaned = "Ajoute un bouton de suppression dans le composant de facturation. \
+                       Ajoute aussi une confirmation.";
+        assert_eq!(guard(raw, cleaned, None), None);
+    }
+
+    #[test]
+    fn a_correction_the_word_list_proves_passes() {
+        // The raw mangles the technical terms; the cleanup writes the ones
+        // the word list gave it. The words that were said do not survive that
+        // swap, so the share falls — and the word list is the proof that the
+        // cleanup corrected rather than answered.
+        let raw = "Lance Cargo Next S dans le Work Tray, puis ouvre une Pull Request sur JHub.";
+        let cleaned = "Lance cargo nextest dans le worktree, puis ouvre une PR sur GitHub.";
+        let context = "Vocabulary likely in play: thurbox, worktree, GitHub, cargo, nextest\n\n";
+        assert_eq!(guard(raw, cleaned, Some(context)), None);
+        // Without the word list, nothing proves the cleanup corrected rather
+        // than drifted, and it is refused.
+        assert!(guard(raw, cleaned, None).is_some());
+    }
+
+    #[test]
+    fn a_french_answer_is_still_refused() {
+        let raw = "Ajoute un bouton de suppression dans le composant de facturation, puis \
+                   confirme avant d'envoyer.";
+        let answer = "Voici comment faire :\n\n```rust\nfn delete() { todo!() }\n```\n\
+                      Ajoutez aussi un test unitaire pour la suppression.";
+        assert!(guard(raw, answer, None).is_some());
     }
 
     #[test]
@@ -820,13 +983,13 @@ mod tests {
             "Here's how you could implement this:\n\n```rust\n#[post(\"/payouts/bulk\")]\n\
                       async fn bulk_transfer(req: Json<BulkRequest>) -> impl Responder {\n    \
                       todo!()\n}\n```\nThen run `cargo nextest run` and push your branch.";
-        assert!(guard(RAW, answer).is_some());
+        assert!(guard(RAW, answer, None).is_some());
     }
 
     #[test]
     fn a_summary_is_refused() {
-        assert!(guard(RAW, "Bulk transfer endpoint, tests, PR.").is_some());
-        assert!(guard(RAW, "  ").is_some());
+        assert!(guard(RAW, "Bulk transfer endpoint, tests, PR.", None).is_some());
+        assert!(guard(RAW, "  ", None).is_some());
     }
 
     #[test]
@@ -863,7 +1026,7 @@ mod tests {
         let raw = "Yeah, uh we should um Yeah, we we we should we we we we we we we we we \
                    we we should create a a a PR to update this into a into a box yeah.";
         let cleaned = "Yeah, we should create a PR to update this into thurbox.";
-        assert_eq!(guard(raw, cleaned), None);
+        assert_eq!(guard(raw, cleaned, None), None);
         assert_eq!(
             fluent("we we we should create a a a PR into a into a box"),
             "we should create a PR into a box"
@@ -873,7 +1036,7 @@ mod tests {
         let answer = "Sure! Here is a plan for the PR:\n1. Add a strip field.\n2. Update the \
                       layout.\n3. Write tests for the kernel, the loader and the docs, then \
                       open it against main with a description of the change.";
-        assert!(guard(raw, answer).is_some());
+        assert!(guard(raw, answer, None).is_some());
     }
 
     #[test]
@@ -891,7 +1054,7 @@ mod tests {
                        you think it helps, great. What I want is to tell you to start or \
                        investigate something, and have you pick the right role. That's the \
                        angle, however you do it.";
-        assert_eq!(guard(raw, cleaned), None);
+        assert_eq!(guard(raw, cleaned, None), None);
     }
 
     /// A long dictation whose second half is a separate request, in the
@@ -917,7 +1080,7 @@ mod tests {
             OVH server. I think what I've done for my personal agent is a good starting \
             point, so reuse that setup, keep the secrets out of the repo, and write a README \
             on how to deploy it from scratch.";
-        assert_eq!(guard(TWO_REQUESTS, cleaned), None);
+        assert_eq!(guard(TWO_REQUESTS, cleaned, None), None);
     }
 
     #[test]
@@ -929,7 +1092,7 @@ mod tests {
             review requests, and the interval should be configurable. The second is when fleet \
             starts, it should pick up the open sessions in thurbox and shepherd them, even the \
             ones created outside of fleet.";
-        let why = guard(TWO_REQUESTS, first_half).expect("refused");
+        let why = guard(TWO_REQUESTS, first_half, None).expect("refused");
         assert!(why.contains("content words"), "{why}");
         // Stops mid-way through the second request, like the cut-off one.
         let cut = "Okay, I think we need a few PRs on fleet. The first one is the shepherd \
@@ -939,7 +1102,7 @@ mod tests {
             the ones created outside of fleet. Separately, I want you to create a new GitHub \
             repo called Vega that sets up a Hermes agent with a Terraform template for the \
             OVH server. I think what I've done for my personal agent...";
-        assert!(guard(TWO_REQUESTS, cut).is_some());
+        assert!(guard(TWO_REQUESTS, cut, None).is_some());
     }
 
     #[test]
@@ -981,7 +1144,7 @@ mod tests {
         let (kept, echo) = strip_echo(LEAK_RAW, &leaked);
         assert_eq!(kept, LEAK_CLEAN);
         assert!(echo.unwrap().starts_with("No preamble"));
-        assert_eq!(guard(LEAK_RAW, kept), None);
+        assert_eq!(guard(LEAK_RAW, kept, None), None);
         // On one line with it, as the paste flattened it.
         let inline = leaked.replace("\n\n", " ");
         assert_eq!(strip_echo(LEAK_RAW, &inline).0, LEAK_CLEAN);
@@ -1013,7 +1176,7 @@ mod tests {
             "Here is the corrected transcript, with no explanation added.",
         );
         assert!(echo.is_some());
-        assert!(guard(RAW, kept).is_some());
+        assert!(guard(RAW, kept, None).is_some());
     }
 
     #[test]
