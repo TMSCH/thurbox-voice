@@ -11,6 +11,9 @@ use std::collections::HashSet;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -476,25 +479,84 @@ fn agent_cli(config: &CleanupConfig, argv: &[String], user: &str) -> Result<Stri
         // the dictation begins is as plain as in a real system prompt.
         format!("<instructions>\n{SYSTEM}\n</instructions>\n\n{user}")
     };
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .arg(prompt)
         // Away from any repository, so no project CLAUDE.md or AGENTS.md is
         // discovered and read on the way in.
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Its own process group: an agent CLI that starts a server of its own
+    // leaves a child holding the pipes, and a read that waits for them would
+    // wait for a pipe that never closes.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .spawn()
         .with_context(|| format!("run {program}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    // The pipes are read while the child runs, or a chatty agent fills the
+    // buffer and blocks on a write nobody reads.
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || read_pipe(out_pipe));
+    let err_reader = std::thread::spawn(move || read_pipe(err_pipe));
+    // A deadline, like the API backends have. Without it, an agent that
+    // never answers holds the daemon — and the daemon is single-threaded, so
+    // the whole dictation waits on it, and nothing else is transcribed.
+    let deadline = Instant::now() + AGENT_TIMEOUT;
+    let status = loop {
+        match child.try_wait().with_context(|| format!("wait {program}"))? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                kill_group(&mut child);
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                bail!(
+                    "{program} did not answer within {}s — giving up on it",
+                    AGENT_TIMEOUT.as_secs()
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if !status.success() {
         let why = [stderr.trim(), stdout.trim()]
             .into_iter()
             .find(|s| !s.is_empty())
             .unwrap_or("no output");
-        bail!("{program} exited with {}: {why}", output.status);
+        bail!("{program} exited with {status}: {why}");
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(stdout)
+}
+
+/// How long an agent CLI may take before it is given up on.
+const AGENT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Read a pipe to its end.
+fn read_pipe(pipe: Option<impl std::io::Read>) -> String {
+    let Some(mut pipe) = pipe else { return String::new() };
+    let mut text = String::new();
+    let _ = pipe.read_to_string(&mut text);
+    text
+}
+
+/// Kill the child and everything it started.
+#[cfg(unix)]
+fn kill_group(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    // The group: the child's own group, made by `process_group(0)`.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_group(child: &mut std::process::Child) {
+    let _ = child.kill();
 }
 
 /// Strip what a model sometimes wraps its answer in despite being asked not

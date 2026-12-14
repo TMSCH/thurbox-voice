@@ -22,3 +22,8 @@ whisper-rs = "0.16.0"
 # Whisper on the GPU where there is one to use.
 [target.'cfg(target_os = "macos")'.dependencies]
 transcribe-rs = { version = "0.3.12", features = ["whisper-metal"] }
+
+# To kill a process group: an agent CLI that starts a server leaves a child
+# holding the pipes, and the cleanup must not wait for it forever.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

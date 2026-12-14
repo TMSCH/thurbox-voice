@@ -1942,6 +1942,7 @@ dependencies = [
  "clap",
  "cpal",
  "hound",
+ "libc",
  "rubato",
  "serde",
  "serde_json",
