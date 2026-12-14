@@ -58,7 +58,7 @@ local function chord()
       return entry.key
     end
   end
-  return "ctrl+space"
+  return "ctrl+alt+v"
 end
 
 --- Single-quoted for `sh -c`. A session id is a UUID, but quoting costs
@@ -193,6 +193,18 @@ return {
   },
 
   keys = {
+    -- Two chords for the same action: `ctrl+alt+v` first, because a
+    -- terminal sends `ctrl+space` as a NUL byte that many terminals never
+    -- deliver as a chord, and macOS gives `ctrl+space` to the input-source
+    -- switcher. `ctrl+space` stays bound for the terminals that do deliver
+    -- it, and for the muscle memory.
+    {
+      key = "ctrl+alt+v",
+      action = TOGGLE,
+      desc = "dictate into the selected session (press again to stop)",
+      scope = "global",
+      group = "Voice",
+    },
     {
       key = "ctrl+space",
       action = TOGGLE,
